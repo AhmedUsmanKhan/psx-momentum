@@ -11,7 +11,7 @@ Built as my nano capstone for CP191 at Minerva University by [@AhmedUsmanKhan](h
 3. [How the strategy works](#how-the-strategy-works)
 4. [Why two markets go through one function](#why-two-markets-go-through-one-function)
 5. [How to run it](#how-to-run-it)
-6. [How it's built](#how-its-built)
+6. [How it's built](#how-its-built) (and how the code is written)
 7. [Tests](#tests)
 8. [Limits](#limits)
 
@@ -128,6 +128,17 @@ Two design choices are worth knowing about:
 
 - **No look-ahead.** A share can only be picked using returns and trading activity from before the holding month. There is a test that changes the final month's returns and checks that no earlier portfolio moves.
 - **No survivorship bias on the PSX side.** The panel is built from every share that traded on each day, so companies that later failed stay in for the months they existed. 268 of the 760 shares stopped trading before the end of the sample.
+
+### How the code is written
+
+The two files that do the backtesting, `momentum.py` and `run_study.py`, follow the same rules:
+
+- **One job per function.** Ranking, picking, turnover, costs and statistics are separate functions, and `run_study.py` has one function per table and one per figure.
+- **Every function has a docstring** that says what goes in, what comes out, and why the step exists.
+- **Names use the vocabulary of the method**: `formation_months`, `winners`, `losers`, `in_universe`, `round_trip_cost`.
+- **No magic numbers.** The sample window, the cut-offs, the costs and the robustness grid are named settings at the top of `run_study.py`.
+- **Comments explain decisions**, such as why the month before the holding month is skipped. They do not repeat the code.
+- **Type hints on every function**, lines of at most 100 characters, and no unused imports (checked with `pyflakes`).
 
 ---
 
