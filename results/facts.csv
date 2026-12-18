@@ -1,0 +1,20 @@
+fact,value
+"correlation of my US long-short (12-1, 30%) with the Kenneth French momentum factor",0.8990609486157639
+"correlation of PSX and US long-short returns (6-1-1, 20%)",0.0292093530794432
+PSX average shares per side,20.0
+S&P 500 average shares per side,85.76642335766424
+PSX average universe size,99.62043795620438
+S&P 500 average universe size,428.86861313868616
+PSX winners average monthly turnover,0.3145985401459854
+S&P 500 winners average monthly turnover,0.3246254052660607
+holding months,137.0
+PSX break-even round-trip cost for winners minus market,0.025075876904985507
+PSX long-short worst drawdown ends in 2019-11 (peak 2019-07),-0.519811957223276
+S&P 500 break-even round-trip cost for winners minus market,0.003016575211580018
+S&P 500 long-short worst drawdown ends in 2024-07 (peak 2021-02),-0.2236791969097487
+correlation of yearly returns: my PSX universe vs KSE-100,0.9385158235457688
+correlation of yearly returns: my S&P universe vs S&P 500 total return,0.9285172425772893
+PSX long-short mean monthly return with a top-50 universe,0.010731479510772036
+PSX long-short t-statistic with a top-50 universe,1.5648403600930358
+PSX long-short mean monthly return with a top-150 universe,0.006289687446198792
+PSX long-short t-statistic with a top-150 universe,1.3019232909615355

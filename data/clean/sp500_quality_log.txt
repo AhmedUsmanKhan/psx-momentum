@@ -1,0 +1,4 @@
+months: 180 (2011-01 to 2025-12)
+tickers ever in the index over the period: 812
+of those, tickers with Yahoo prices: 601
+member-months with a return: 81.1% on average, lowest month 0.0% (2011-01), latest month 97.4%

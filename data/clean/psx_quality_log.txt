@@ -1,0 +1,6 @@
+trading days read: 2,951 (2014-01-01 to 2025-12-31)
+ordinary-share symbols ever seen: 760
+daily observations: 1,046,072
+rows beyond the exchange price limit, set to zero return: 20
+rows with no LDCP, set to zero return: 0
+symbols that stopped trading before the end of the sample (kept in the panel): 268

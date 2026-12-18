@@ -1,0 +1,409 @@
+"""
+Run the whole study and write every table and figure in the report.
+
+Run the two panel builders first (build_psx_panel.py, build_sp500_panel.py),
+then:  python run_study.py
+
+Tables go to results/ as CSV files and figures go to figures/ as PNG files.
+Nothing in the report is typed by hand: every number comes from one of them.
+"""
+import os
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+from momentum import after_costs, max_drawdown, run_momentum, summarise, top_by_trading_value
+
+# ---- Settings (the decisions are explained in the report's Data and Method sections) ----
+FIRST_HOLDING_MONTH = "2014-08"      # first month both markets have a full 6-1-1 signal
+LAST_HOLDING_MONTH = "2025-12"
+SPLIT_MONTH = "2020-01"              # sub-period split: before and after the start of 2020
+FORMATION, SKIP, FRACTION = 6, 1, 0.20
+PSX_UNIVERSE_SIZE = 100
+ROUND_TRIP_COST = {"PSX": 0.004, "S&P 500": 0.001}
+GRID_FORMATIONS = [3, 6, 9, 12]
+GRID_FRACTIONS = [0.10, 0.20, 0.30]
+COLOUR = {"PSX": "#1B7F4B", "S&P 500": "#1F4E9C"}
+
+# KSE-100 calendar-year returns in percent, from the index's annual table
+# (Wikipedia, "KSE 100 Index", which reproduces the PSX year-end closes).
+KSE100_ANNUAL = {2015: 2.13, 2016: 45.68, 2017: -15.34, 2018: -8.41, 2019: 9.90, 2020: 7.41,
+                 2021: 1.92, 2022: -9.36, 2023: 54.50, 2024: 84.35, 2025: 51.18}
+
+os.makedirs("results", exist_ok=True)
+os.makedirs("figures", exist_ok=True)
+
+
+# ----------------------------------------------------------------------------- loading
+
+def read_month_table(path: str) -> pd.DataFrame:
+    """Read a month x share CSV and turn the first column into monthly periods."""
+    table = pd.read_csv(path, index_col=0)
+    table.index = pd.PeriodIndex(table.index, freq="M")
+    return table
+
+
+def pakistan_risk_free() -> pd.Series:
+    """
+    Monthly risk-free return for Pakistan.
+
+    Up to December 2021 this is the Treasury bill rate from the IMF's
+    International Financial Statistics. The IMF series stops there, so from
+    January 2022 I use the State Bank of Pakistan policy rate, which T-bill
+    yields track closely. Both are annual percentages, converted to a monthly return.
+    """
+    months = pd.period_range("2014-01", LAST_HOLDING_MONTH, freq="M")
+    tbill = pd.read_csv("data/raw/pk_tbill_imf.csv", index_col=0)["tbill_percent"]
+    tbill.index = pd.PeriodIndex(tbill.index, freq="M")
+    annual = tbill.reindex(months).ffill()            # a few months are blank in the IMF file
+
+    policy = pd.read_csv("data/raw/pk_policy_rate.csv", parse_dates=["effective_date"])
+    for month in months[months >= pd.Period("2022-01", freq="M")]:
+        in_force = policy[policy["effective_date"] <= month.end_time]
+        annual[month] = in_force.iloc[-1]["policy_rate_percent"]
+    return (1 + annual / 100) ** (1 / 12) - 1
+
+
+def us_risk_free_and_momentum_factor() -> tuple[pd.Series, pd.Series]:
+    """Read the US T-bill return and the published momentum factor from the Kenneth French files."""
+    def read_french(path: str, position: int) -> pd.Series:
+        """Read one column of a French file; monthly rows start with a date such as 201408."""
+        rows = {}
+        for line in open(path):
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) > position and len(parts[0]) == 6 and parts[0].isdigit():
+                rows[pd.Period(parts[0][:4] + "-" + parts[0][4:], freq="M")] = float(parts[position]) / 100
+        return pd.Series(rows)
+
+    risk_free = read_french("data/raw/F-F_Research_Data_Factors.csv", 4)   # columns: date, Mkt-RF, SMB, HML, RF
+    momentum_factor = read_french("data/raw/F-F_Momentum_Factor.csv", 1)        # columns: date, Mom
+    return risk_free, momentum_factor
+
+
+def load_markets() -> dict:
+    """Load both markets into the same shape: returns, universe, risk-free rate, cost."""
+    psx_returns = read_month_table("data/clean/psx_monthly_returns.csv")
+    psx_value = read_month_table("data/clean/psx_monthly_value.csv")
+    us_returns = read_month_table("data/clean/sp500_monthly_returns.csv")
+    us_members = read_month_table("data/clean/sp500_membership.csv").astype(bool)
+    us_risk_free, _ = us_risk_free_and_momentum_factor()
+    return {
+        "PSX": {"returns": psx_returns,
+                "universe": top_by_trading_value(psx_value, PSX_UNIVERSE_SIZE, lookback_months=6),
+                "risk_free": pakistan_risk_free()},
+        "S&P 500": {"returns": us_returns, "universe": us_members, "risk_free": us_risk_free},
+    }
+
+
+def backtest(market: dict, formation: int = FORMATION, fraction: float = FRACTION) -> pd.DataFrame:
+    """Run one specification on one market and keep the common sample window."""
+    result = run_momentum(market["returns"], market["universe"], formation, SKIP, fraction)
+    return result.loc[FIRST_HOLDING_MONTH:LAST_HOLDING_MONTH]
+
+
+# ----------------------------------------------------------------------------- tables
+
+def headline_table(results: dict, markets: dict) -> pd.DataFrame:
+    """Table 2: every portfolio in both markets, before and after trading costs."""
+    rows = []
+    for name, result in results.items():
+        risk_free, cost = markets[name]["risk_free"], ROUND_TRIP_COST[name]
+        winners_net = after_costs(result["winners"], result["turnover_winners"], cost)
+        long_short_net = after_costs(result["long_short"],
+                                     result["turnover_winners"] + result["turnover_losers"], cost)
+        series = {
+            "Winners (long-only)": (result["winners"], risk_free),
+            "Winners after costs": (winners_net, risk_free),
+            "Market (all universe shares)": (result["universe"], risk_free),
+            "Losers": (result["losers"], risk_free),
+            "Winners minus market": (result["winners"] - result["universe"], None),
+            "Long-short (winners minus losers)": (result["long_short"], None),
+            "Long-short after costs": (long_short_net, None),
+        }
+        for label, (returns, rf) in series.items():
+            rows.append({"market": name, "portfolio": label, **summarise(returns, rf)})
+    return pd.DataFrame(rows)
+
+
+def subperiod_table(results: dict) -> pd.DataFrame:
+    """Table 3: the same statistics before and after the start of 2020."""
+    rows = []
+    for name, result in results.items():
+        periods = {"2014-2019": result.loc[:"2019-12"], "2020-2025": result.loc[SPLIT_MONTH:]}
+        for period, part in periods.items():
+            for label, returns in {"Winners minus market": part["winners"] - part["universe"],
+                                   "Long-short": part["long_short"]}.items():
+                rows.append({"market": name, "period": period, "portfolio": label, **summarise(returns)})
+    return pd.DataFrame(rows)
+
+
+def robustness_grid(markets: dict) -> pd.DataFrame:
+    """Table 4: rerun with every formation window and cut-off to see if 6 months / 20% is special."""
+    rows = []
+    for name, market in markets.items():
+        for formation in GRID_FORMATIONS:
+            for fraction in GRID_FRACTIONS:
+                result = backtest(market, formation, fraction)
+                long_short = summarise(result["long_short"])
+                versus_market = summarise(result["winners"] - result["universe"])
+                rows.append({"market": name, "formation_months": formation, "fraction": fraction,
+                             "long_short_mean_monthly": long_short["mean_monthly"],
+                             "long_short_t": long_short["t_stat"],
+                             "winners_minus_market_mean_monthly": versus_market["mean_monthly"],
+                             "winners_minus_market_t": versus_market["t_stat"]})
+    return pd.DataFrame(rows)
+
+
+def cost_sweep(results: dict) -> pd.DataFrame:
+    """Table 5: how the winners' edge over the market shrinks as trading gets more expensive."""
+    rows = []
+    for name, result in results.items():
+        edge = result["winners"] - result["universe"]
+        for cost in np.arange(0, 0.0101, 0.001):
+            net = after_costs(edge, result["turnover_winners"], cost)
+            rows.append({"market": name, "round_trip_cost": round(cost, 4),
+                         "annual_edge_after_costs": net.mean() * 12, "t_stat": summarise(net)["t_stat"]})
+    return pd.DataFrame(rows)
+
+
+def yearly_check(results: dict) -> pd.DataFrame:
+    """Table 1: my universe's calendar-year return next to the published index return."""
+    sp500 = pd.read_csv("data/raw/sp500_total_return_monthly.csv", index_col=0).iloc[:, 0]
+    sp500.index = pd.PeriodIndex(sp500.index, freq="M")
+    sp500_annual = sp500.groupby(sp500.index.year).last().pct_change() * 100
+
+    rows = []
+    for year in range(2015, 2026):
+        row = {"year": year}
+        for name, result in results.items():
+            in_year = result["universe"][result.index.year == year]
+            row[f"{name} my universe %"] = ((1 + in_year).prod() - 1) * 100
+        row["KSE-100 %"] = KSE100_ANNUAL[year]
+        row["S&P 500 total return %"] = sp500_annual.get(year, np.nan)
+        rows.append(row)
+    table = pd.DataFrame(rows)
+    return table
+
+
+def dollar_table(results: dict) -> pd.DataFrame:
+    """Table 6: Pakistani portfolios measured in US dollars instead of rupees."""
+    rate = pd.read_csv("data/raw/usdpkr_monthly.csv", index_col=0)["pkr_per_usd"]
+    rate.index = pd.PeriodIndex(rate.index, freq="M")
+    # If the rupee goes from 100 to 110 per dollar, a rupee holding loses 100/110 - 1 in dollars.
+    currency_return = rate.shift(1) / rate - 1
+    rows = []
+    for label in ["winners", "universe"]:
+        rupee = results["PSX"][label]
+        dollar = (1 + rupee) * (1 + currency_return.reindex(rupee.index)) - 1
+        rows.append({"portfolio": f"PSX {label}", "currency": "PKR", **summarise(rupee)})
+        rows.append({"portfolio": f"PSX {label}", "currency": "USD", **summarise(dollar)})
+    for label in ["winners", "universe"]:
+        rows.append({"portfolio": f"S&P 500 {label}", "currency": "USD", **summarise(results["S&P 500"][label])})
+    return pd.DataFrame(rows)
+
+
+# ----------------------------------------------------------------------------- figures
+
+def style(axis, title: str, y_label: str) -> None:
+    """Shared look for every chart: light grid, no top or right border."""
+    axis.set_title(title, fontsize=11, loc="left")
+    axis.set_ylabel(y_label)
+    axis.grid(alpha=0.3)
+    for side in ["top", "right"]:
+        axis.spines[side].set_visible(False)
+
+
+def dates(result: pd.DataFrame):
+    """Month-end timestamps, because matplotlib cannot plot Period objects directly."""
+    return result.index.to_timestamp(how="end")
+
+
+def figure_growth(results: dict) -> None:
+    """Figure 3: what 1 unit of local currency grew to in winners, the market and losers."""
+    figure, axes = plt.subplots(1, 2, figsize=(11, 4), sharey=False)
+    for axis, (name, result) in zip(axes, results.items()):
+        for label, line, width in [("winners", "-", 2.2), ("universe", "--", 1.5), ("losers", ":", 1.5)]:
+            wealth = (1 + result[label]).cumprod()
+            shown = {"winners": "Winners (top 20%)", "universe": "Market (whole universe)", "losers": "Losers (bottom 20%)"}[label]
+            axis.plot(dates(result), wealth, line, color=COLOUR[name], linewidth=width, label=shown)
+        axis.set_yscale("log")
+        axis.set_yticks([0.5, 1, 2, 4, 8, 16])
+        axis.set_yticklabels(["0.5", "1", "2", "4", "8", "16"])
+        currency = "rupee" if name == "PSX" else "dollar"
+        style(axis, f"{name}: growth of 1 {currency}, Aug 2014 to Dec 2025", f"Value of 1 {currency} (log scale)")
+        axis.legend(frameon=False, fontsize=9)
+    figure.tight_layout()
+    figure.savefig("figures/fig3_growth.png", dpi=200)
+    plt.close(figure)
+
+
+def figure_long_short(results: dict) -> None:
+    """Figure 4: cumulative winners-minus-losers return in both markets on one axis."""
+    figure, axis = plt.subplots(figsize=(8, 4))
+    for name, result in results.items():
+        axis.plot(dates(result), (1 + result["long_short"]).cumprod(), color=COLOUR[name], linewidth=2, label=name)
+    axis.axhline(1, color="black", linewidth=0.8)
+    axis.axvspan(pd.Timestamp("2020-02-01"), pd.Timestamp("2020-04-30"), color="grey", alpha=0.2)
+    axis.text(pd.Timestamp("2020-05-15"), axis.get_ylim()[1] * 0.97, "Covid crash", fontsize=8, va="top")
+    style(axis, "Winners minus losers (6-1-1, top and bottom 20%), before costs", "Growth of 1 unit")
+    axis.legend(frameon=False)
+    figure.tight_layout()
+    figure.savefig("figures/fig4_long_short.png", dpi=200)
+    plt.close(figure)
+
+
+def figure_drawdown(results: dict) -> None:
+    """Figure 5: how far below its previous peak each long-only portfolio was."""
+    figure, axes = plt.subplots(1, 2, figsize=(11, 3.6), sharey=True)
+    for axis, (name, result) in zip(axes, results.items()):
+        for label, line in [("winners", "-"), ("universe", "--")]:
+            wealth = (1 + result[label]).cumprod()
+            drawdown = (wealth / wealth.cummax() - 1) * 100
+            shown = "Winners" if label == "winners" else "Market"
+            axis.plot(dates(result), drawdown, line, color=COLOUR[name], linewidth=1.6, label=shown)
+        style(axis, f"{name}: drawdown from previous peak", "Percent below peak")
+        axis.legend(frameon=False, fontsize=9, loc="lower left")
+    figure.tight_layout()
+    figure.savefig("figures/fig5_drawdown.png", dpi=200)
+    plt.close(figure)
+
+
+def figure_grid(grid: pd.DataFrame) -> None:
+    """Figure 6: heatmaps of the long-short t-statistic for every formation window and cut-off."""
+    figure, axes = plt.subplots(1, 2, figsize=(10, 3.8), layout="constrained")
+    for axis, name in zip(axes, ["PSX", "S&P 500"]):
+        part = grid[grid["market"] == name]
+        t_values = part.pivot(index="formation_months", columns="fraction", values="long_short_t")
+        monthly = part.pivot(index="formation_months", columns="fraction", values="long_short_mean_monthly")
+        image = axis.imshow(t_values.values, cmap="RdYlGn", vmin=-3, vmax=3, aspect="auto")
+        for row in range(t_values.shape[0]):
+            for column in range(t_values.shape[1]):
+                t = t_values.values[row, column]
+                axis.text(column, row, f"{monthly.values[row, column] * 100:+.2f}%\n(t = {t:.2f})",
+                          ha="center", va="center", fontsize=8.5,
+                          color="white" if abs(t) > 2.2 else "black")     # dark cells need light text
+        axis.set_xticks(range(len(t_values.columns)))
+        axis.set_xticklabels([f"{int(f * 100)}%" for f in t_values.columns])
+        axis.set_xlabel("Share of the universe bought and shorted")
+        axis.set_yticks(range(len(t_values.index)))
+        axis.set_yticklabels([f"{m} months" for m in t_values.index])
+        axis.set_title(f"{name}: winners minus losers, per month", fontsize=10, loc="left")
+    axes[0].set_ylabel("Formation window")
+    figure.colorbar(image, ax=axes, label="t-statistic", shrink=0.85)
+    figure.savefig("figures/fig6_robustness.png", dpi=200)
+    plt.close(figure)
+
+
+def figure_costs(sweep: pd.DataFrame) -> None:
+    """Figure 7: the winners' yearly edge over the market at different trading costs."""
+    figure, axis = plt.subplots(figsize=(7, 3.8))
+    for name in ["PSX", "S&P 500"]:
+        part = sweep[(sweep["market"] == name) & (sweep["round_trip_cost"] != "break-even")]
+        axis.plot(part["round_trip_cost"].astype(float) * 100, part["annual_edge_after_costs"] * 100,
+                  marker="o", color=COLOUR[name], label=name)
+        axis.axvline(ROUND_TRIP_COST[name] * 100, color=COLOUR[name], linestyle=":", linewidth=1)
+    axis.axhline(0, color="black", linewidth=0.8)
+    axis.set_xlabel("Round-trip trading cost (percent of the amount traded)")
+    style(axis, "Winners minus market, per year, after trading costs", "Percent per year")
+    axis.legend(frameon=False)
+    figure.tight_layout()
+    figure.savefig("figures/fig7_costs.png", dpi=200)
+    plt.close(figure)
+
+
+def figure_summary(results: dict, headline: pd.DataFrame) -> None:
+    """Executive-summary visual: one bar per market for the yearly winners-minus-losers return."""
+    figure, axis = plt.subplots(figsize=(6, 3.4))
+    rows = headline[headline["portfolio"] == "Long-short (winners minus losers)"].set_index("market")
+    names = ["PSX", "S&P 500"]
+    values = [rows.loc[n, "mean_monthly"] * 12 * 100 for n in names]
+    bars = axis.bar(["Pakistan (PSX)", "United States (S&P 500)"], values, color=[COLOUR[n] for n in names], width=0.55)
+    for bar, name, value in zip(bars, names, values):
+        axis.text(bar.get_x() + bar.get_width() / 2, value + (0.4 if value >= 0 else -0.4),
+                  f"{value:+.1f}% a year\n(t = {rows.loc[name, 't_stat']:.2f})", ha="center",
+                  va="bottom" if value >= 0 else "top", fontsize=10)
+    axis.axhline(0, color="black", linewidth=0.8)
+    axis.set_ylim(min(values + [0]) - 4, max(values + [0]) + 5)
+    style(axis, "Past winners minus past losers, Aug 2014 to Dec 2025", "Percent per year, before costs")
+    figure.tight_layout()
+    figure.savefig("figures/fig0_summary.png", dpi=200)
+    plt.close(figure)
+
+
+# ----------------------------------------------------------------------------- main
+
+def main() -> None:
+    markets = load_markets()
+    results = {name: backtest(market) for name, market in markets.items()}
+    for name, result in results.items():
+        result.to_csv(f"results/monthly_{name.replace('&', '').replace(' ', '_').lower()}.csv")
+
+    headline = headline_table(results, markets)
+    subperiods = subperiod_table(results)
+    grid = robustness_grid(markets)
+    sweep = cost_sweep(results)
+    check = yearly_check(results)
+    dollars = dollar_table(results)
+
+    # Sanity check on my own code: my US series should move with the published momentum factor.
+    _, published_factor = us_risk_free_and_momentum_factor()
+    us_12_month = backtest(markets["S&P 500"], formation=12, fraction=0.30)["long_short"]
+    correlation = us_12_month.corr(published_factor.reindex(us_12_month.index))
+    facts = pd.DataFrame([
+        {"fact": "correlation of my US long-short (12-1, 30%) with the Kenneth French momentum factor", "value": correlation},
+        {"fact": "correlation of PSX and US long-short returns (6-1-1, 20%)",
+         "value": results["PSX"]["long_short"].corr(results["S&P 500"]["long_short"])},
+        {"fact": "PSX average shares per side", "value": results["PSX"]["n_per_side"].mean()},
+        {"fact": "S&P 500 average shares per side", "value": results["S&P 500"]["n_per_side"].mean()},
+        {"fact": "PSX average universe size", "value": results["PSX"]["n_universe"].mean()},
+        {"fact": "S&P 500 average universe size", "value": results["S&P 500"]["n_universe"].mean()},
+        {"fact": "PSX winners average monthly turnover", "value": results["PSX"]["turnover_winners"].mean()},
+        {"fact": "S&P 500 winners average monthly turnover", "value": results["S&P 500"]["turnover_winners"].mean()},
+        {"fact": "holding months", "value": len(results["PSX"])},
+    ])
+    extra = []
+    for name, result in results.items():
+        edge = result["winners"] - result["universe"]
+        # The round-trip cost at which trading uses up the winners' whole edge over the market.
+        extra.append({"fact": f"{name} break-even round-trip cost for winners minus market",
+                      "value": edge.mean() / result["turnover_winners"].mean()})
+        wealth = (1 + result["long_short"]).cumprod()
+        drawdown = wealth / wealth.cummax() - 1
+        extra.append({"fact": f"{name} long-short worst drawdown ends in {drawdown.idxmin()} (peak {wealth.loc[:drawdown.idxmin()].idxmax()})",
+                      "value": drawdown.min()})
+    check_table = check.set_index("year")
+    extra.append({"fact": "correlation of yearly returns: my PSX universe vs KSE-100",
+                  "value": check_table["PSX my universe %"].corr(check_table["KSE-100 %"])})
+    extra.append({"fact": "correlation of yearly returns: my S&P universe vs S&P 500 total return",
+                  "value": check_table["S&P 500 my universe %"].corr(check_table["S&P 500 total return %"])})
+    # Does the PSX result depend on my choice of 100 shares for the universe?
+    psx_value = read_month_table("data/clean/psx_monthly_value.csv")
+    for size in [50, 150]:
+        other = {"returns": markets["PSX"]["returns"], "universe": top_by_trading_value(psx_value, size, 6)}
+        stats = summarise(backtest(other)["long_short"])
+        extra.append({"fact": f"PSX long-short mean monthly return with a top-{size} universe", "value": stats["mean_monthly"]})
+        extra.append({"fact": f"PSX long-short t-statistic with a top-{size} universe", "value": stats["t_stat"]})
+    facts = pd.concat([facts, pd.DataFrame(extra)], ignore_index=True)
+
+    for name, table in {"table1_yearly_check": check, "table2_headline": headline, "table3_subperiods": subperiods,
+                        "table4_robustness_grid": grid, "table5_cost_sweep": sweep, "table6_dollars": dollars,
+                        "facts": facts}.items():
+        table.to_csv(f"results/{name}.csv", index=False)
+
+    figure_summary(results, headline)
+    figure_growth(results)
+    figure_long_short(results)
+    figure_drawdown(results)
+    figure_grid(grid)
+    figure_costs(sweep)
+
+    pd.set_option("display.width", 200)
+    print(headline.round(3).to_string(index=False))
+    print(facts.to_string(index=False))
+
+
+if __name__ == "__main__":
+    main()
